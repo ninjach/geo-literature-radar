@@ -6,8 +6,11 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    # Daily at 05:17 Asia/Shanghai. The offset avoids public API traffic peaks.
-    - cron: "17 21 * * *"
+    # UTC: primary 00:17 Asia/Shanghai; recovery probes 01:47, 03:23, 06:13.
+    - cron: "17 16 * * *"
+    - cron: "47 17 * * *"
+    - cron: "23 19 * * *"
+    - cron: "13 22 * * *"
 
 permissions:
   contents: write
@@ -22,16 +25,23 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      publish: ${{ steps.radar.outputs.publish }}
+      digest: ${{ steps.radar.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # A delayed cron run must see data persisted by an earlier run.
+          ref: ${{ github.event_name == 'schedule' && 'main' || github.ref }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Refresh literature metadata and build static site
+      - name: Check Beijing freshness, recover and build as needed
+        id: radar
         working-directory: website
         env:
           STATIC_WINDOW_MONTHS: 12
@@ -47,13 +57,93 @@ jobs:
           OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
           OPENALEX_MAILTO: ${{ secrets.OPENALEX_MAILTO }}
           CROSSREF_MAILTO: ${{ secrets.CROSSREF_MAILTO }}
-        run: node server.js --build-pages --refresh
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const { createHash } = require('node:crypto');
+          const { buildPagesDist, validatePayload, JOURNALS } = require('./server.js');
+          const file = 'assets/data/articles.json';
+          const page = 'https://ninjach.github.io/geo-literature-radar/' + file;
+          const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+          const output = (k,v) => fs.appendFileSync(process.env.GITHUB_OUTPUT, k + '=' + v + '\n');
+          const day = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai'});
+          function current(p, now = Date.now()) {
+            const created = Date.parse(p?.createdAt);
+            const h = p?.sourceHealth;
+            const n = JOURNALS.length;
+            return Number.isFinite(created) && created <= now &&
+              day.format(created) === day.format(now) &&
+              !p.stale && p.validation?.ok === true && Array.isArray(p.articles) &&
+              p.count === p.articles.length && validatePayload(p).ok &&
+              ['healthy', 'warning'].includes(h?.status) &&
+              h.totalJournals === n && h.representedJournals === n &&
+              h.missingJournals?.length === 0 && Number.isInteger(h.freshJournals) &&
+              h.freshJournals >= Math.ceil(n * 0.75) && h.freshJournals <= n;
+          }
+          async function liveMatches(bytes) {
+            try {
+              const r = await fetch(page + '?probe=' + Date.now(), {
+                cache:'no-store', signal:AbortSignal.timeout(15000)
+              });
+              return r.ok && hash(Buffer.from(await r.arrayBuffer())) === hash(bytes);
+            } catch { return false; }
+          }
+          async function main() {
+            let bytes, old;
+            try {
+              bytes = fs.readFileSync(file);
+              old = JSON.parse(bytes);
+            } catch { console.log('No readable snapshot; refresh required.'); }
+            const scheduled = process.env.GITHUB_EVENT_NAME === 'schedule';
+            const good = current(old);
+            const complete = good && old.sourceHealth.freshJournals === JOURNALS.length;
+            const live = scheduled && good && await liveMatches(bytes);
+            if (complete && live) {
+              console.log('Today\'s Beijing snapshot already published; no source requests.');
+              output('publish', 'false');
+              return;
+            }
+            // Repair a missed deployment before attempting another metadata harvest.
+            const refresh = !scheduled || !good || live;
+            console.log(refresh ? 'Fetching metadata.' : 'Rebuilding from the checked-in dataset.');
+            const data = await buildPagesDist({refresh, months:Number(process.env.STATIC_WINDOW_MONTHS)});
+            if (!current(data)) throw Error('Snapshot stale, invalid or degraded. Keeping previous public data.');
+            if (good && Date.parse(data.createdAt) < Date.parse(old.createdAt))
+              throw Error('Refusing to roll back a newer snapshot.');
+            if (refresh && good && data.sourceHealth.freshJournals < old.sourceHealth.freshJournals)
+              throw Error('Coverage fell below today’s previous run; keeping the better snapshot.');
+            if (data.sourceHealth.freshJournals < JOURNALS.length)
+              console.log('::warning::Partial fresh coverage. A later scheduled probe will retry.');
+            // An upstream HTTP error can contain credential-bearing query parameters.
+            if (Array.isArray(data.errors)) {
+              data.errors = data.errors.map(e => String(e).replace(/(https?:\/\/[^\s?]+)\?\S+/gi, '$1?[redacted]'));
+            }
+            const clean = JSON.stringify(data, null, 2);
+            for (const key of ['OPENALEX_API_KEY','OPENALEX_MAILTO','CROSSREF_MAILTO']) {
+              const v = process.env[key];
+              if (v && (clean.includes(v) || clean.includes(encodeURIComponent(v))))
+                throw Error('Refusing to publish confidential source settings.');
+            }
+            fs.writeFileSync(file, clean);
+            fs.writeFileSync('dist/' + file, clean);
+            output('digest', hash(clean));
+            output('publish', 'true');
+            console.log('Snapshot', data.createdAt, 'articles', data.count, 'fresh journals', data.sourceHealth.freshJournals);
+          }
+          main().catch(e => {
+            console.error('::error::' + (/^(Snapshot stale|Refusing to|Coverage fell)/.test(e.message)
+              ? e.message : 'Build failed; check source availability and runner configuration.'));
+            process.exitCode = 1;
+          });
+          NODE
 
       - name: Validate generated dataset
+        if: steps.radar.outputs.publish == 'true'
         working-directory: website
         run: node server.js --validate-static
 
       - name: Persist refreshed dataset
+        if: steps.radar.outputs.publish == 'true'
         run: |
           git config user.name "geo-literature-radar[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -64,11 +154,14 @@ jobs:
           fi
 
       - name: Upload Pages artifact
+        if: steps.radar.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: website/dist
 
   deploy:
+    if: needs.build.outputs.publish == 'true'
+    timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -78,3 +171,23 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify live data against the exact build
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://ninjach.github.io/geo-literature-radar/assets/data/articles.json'
+          for attempt in 1 2 3 4 5 6; do
+            if actual=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' \
+                "$url?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" | sha256sum); then
+              if [[ "${actual%% *}" == "$EXPECTED" ]]; then
+                echo 'Pages serves the validated snapshot.'
+                exit 0
+              fi
+            fi
+            if [[ $attempt -lt 6 ]]; then sleep 12; fi
+          done
+          echo '::error::Pages did not serve the expected snapshot. Next scheduled check will retry.'
+          exit 1
