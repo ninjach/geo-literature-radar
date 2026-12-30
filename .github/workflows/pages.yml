@@ -106,12 +106,15 @@ jobs:
             // Repair a missed deployment before attempting another metadata harvest.
             const refresh = !scheduled || !good || live;
             console.log(refresh ? 'Fetching metadata.' : 'Rebuilding from the checked-in dataset.');
-            const data = await buildPagesDist({refresh, months:Number(process.env.STATIC_WINDOW_MONTHS)});
+            let data = await buildPagesDist({refresh, months:Number(process.env.STATIC_WINDOW_MONTHS)});
             if (!current(data)) throw Error('Snapshot stale, invalid or degraded. Keeping previous public data.');
             if (good && Date.parse(data.createdAt) < Date.parse(old.createdAt))
               throw Error('Refusing to roll back a newer snapshot.');
-            if (refresh && good && data.sourceHealth.freshJournals < old.sourceHealth.freshJournals)
-              throw Error('Coverage fell below today’s previous run; keeping the better snapshot.');
+            if (refresh && good && data.sourceHealth.freshJournals < old.sourceHealth.freshJournals) {
+              console.log('::warning::Fresh journals fell from ' + old.sourceHealth.freshJournals +
+                ' to ' + data.sourceHealth.freshJournals + '; reusing the validated same-day snapshot.');
+              data = old;
+            }
             if (data.sourceHealth.freshJournals < JOURNALS.length)
               console.log('::warning::Partial fresh coverage. A later scheduled probe will retry.');
             // An upstream HTTP error can contain credential-bearing query parameters.
@@ -131,7 +134,7 @@ jobs:
             console.log('Snapshot', data.createdAt, 'articles', data.count, 'fresh journals', data.sourceHealth.freshJournals);
           }
           main().catch(e => {
-            console.error('::error::' + (/^(Snapshot stale|Refusing to|Coverage fell)/.test(e.message)
+            console.error('::error::' + (/^(Snapshot stale|Refusing to)/.test(e.message)
               ? e.message : 'Build failed; check source availability and runner configuration.'));
             process.exitCode = 1;
           });
